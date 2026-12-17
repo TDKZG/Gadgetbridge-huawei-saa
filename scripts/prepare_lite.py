@@ -72,7 +72,9 @@ def verify(path):
     if root.get("package") != PACKAGE:
         raise ValueError(f"Unexpected package: {root.get('package')}")
     perms = {n.get(A+"name") for n in root if n.tag in PERM_TAGS}
-    allowed = ALLOWED | {PACKAGE+".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"}
+    # AndroidX WorkManager declares ACCESS_NETWORK_STATE to evaluate job constraints.
+    # This normal permission cannot open network sockets; INTERNET remains forbidden.
+    allowed = ALLOWED | {"android.permission.ACCESS_NETWORK_STATE", PACKAGE+".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"}
     unexpected = perms - allowed
     missing = {"android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"} - perms
     app = root.find("application")
