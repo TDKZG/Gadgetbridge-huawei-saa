@@ -31,46 +31,47 @@ jobs:
           python3 scripts/prepare_lite.py patch upstream | tee reports/patch.txt
           git -C upstream diff > reports/fit3-lite.patch
           git -C upstream rev-parse HEAD > reports/source-commit.txt
-      - name: Prepare official Gadgetbridge SDK container
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android SDK 37.0 (versioned package)
         shell: bash
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          IMAGE=codeberg.org/freeyourgadget/android-fdroid-tools:37.0.0-0
-          docker pull "$IMAGE"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | tee reports/build-image.txt
-          docker run --rm --entrypoint /bin/bash "$IMAGE" -c '
-            set -eu
-            java -version
-            SDK_ROOT=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}
-            test -f "$SDK_ROOT/platforms/android-37/android.jar"
-            find "$SDK_ROOT/cmdline-tools" -type f -name apkanalyzer -print
-          '
-      - name: Compile release (unsigned) with official SDK image
-        shell: bash
-        run: |
-          set -euo pipefail
-          IMAGE="$(cat reports/build-image.txt)"
-          docker run --rm --entrypoint /bin/bash \
-            -v "$GITHUB_WORKSPACE/upstream:/repo" -w /repo "$IMAGE" -c '
-              set -euo pipefail
-              git config --global --add safe.directory /repo
-              bash gradlew --no-daemon :app:assembleMainlineRelease
-            '
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_TOOLS="$SDK_ROOT/cmdline-tools/latest/bin"
+          test -x "$SDK_TOOLS/sdkmanager" || { echo "::error::Missing sdkmanager at $SDK_TOOLS"; exit 1; }
+          test -x "$SDK_TOOLS/apkanalyzer" || { echo "::error::Missing apkanalyzer at $SDK_TOOLS"; exit 1; }
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_TOOLS" >> "$GITHUB_PATH"
+          java -version
+          "$SDK_TOOLS/sdkmanager" --sdk_root="$SDK_ROOT" --list_installed | tee reports/sdk-installed.txt
+          if [[ ! -f "$SDK_ROOT/platforms/android-37.0/android.jar" && ! -f "$SDK_ROOT/platforms/android-37/android.jar" ]]; then
+            "$SDK_TOOLS/sdkmanager" --sdk_root="$SDK_ROOT" 'platforms;android-37.0'
+          fi
+          if [[ ! -f "$SDK_ROOT/platforms/android-37.0/android.jar" && ! -f "$SDK_ROOT/platforms/android-37/android.jar" ]]; then
+            "$SDK_TOOLS/sdkmanager" --sdk_root="$SDK_ROOT" --list > reports/sdk-available.txt
+            echo "::error::API 37 SDK android.jar is missing"
+            exit 1
+          fi
+          if [[ ! -x "$SDK_ROOT/build-tools/37.0.0/aapt2" ]]; then
+            "$SDK_TOOLS/sdkmanager" --sdk_root="$SDK_ROOT" 'build-tools;37.0.0'
+          fi
+          test -x "$SDK_ROOT/build-tools/37.0.0/aapt2"
+          ls -la "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools" | tee reports/sdk-paths.txt
+      - name: Compile release (unsigned)
+        working-directory: upstream
+        run: bash gradlew --no-daemon --stacktrace :app:assembleMainlineRelease
       - name: Inspect final APK permissions
         shell: bash
         run: |
           set -euo pipefail
           mapfile -t apks < <(find upstream/app/build/outputs/apk/mainline/release -name '*.apk')
           test "${#apks[@]}" = 1
-          IMAGE="$(cat reports/build-image.txt)"
-          docker run --rm --entrypoint /bin/bash \
-            -v "$GITHUB_WORKSPACE/upstream:/repo:ro" "$IMAGE" -c '
-              set -euo pipefail
-              SDK_ROOT=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}
-              tool=$(command -v apkanalyzer || find "$SDK_ROOT/cmdline-tools" -type f -name apkanalyzer -print -quit)
-              test -n "$tool"
-              "$tool" manifest print "$1"
-            ' _ "/repo/${apks[0]#upstream/}" > reports/AndroidManifest.xml
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "${apks[0]}" > reports/AndroidManifest.xml
           python3 scripts/prepare_lite.py verify reports/AndroidManifest.xml | tee reports/manifest-check.txt
           mkdir -p verified
           cp "${apks[0]}" verified/fit3-lite-unsigned.apk
