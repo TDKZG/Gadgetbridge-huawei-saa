@@ -28,7 +28,7 @@ No signing credentials are configured by committing this workflow; the owner mus
 ## Design choices
 - No firmware changes; keep Huawei DvLite sensor code and manual experimental opt-in.
 - Remove SMS, contacts, call, camera, background location, Internet Helper and other permissions outside the initial allowlist.
-- Disable Android notification listener and monitor services; limit initial permission wizard.
+- Remove Android notification listener and monitor service registrations entirely; limit the initial permission wizard. Final APK verification rejects notification-listener and accessibility declarations even if disabled. Notification relaying is not part of this Lite variant.
 - Permit only the additional normal AndroidX WorkManager ACCESS_NETWORK_STATE permission observed in build #4. It does not grant network socket access; INTERNET remains forbidden. See https://developer.android.com/reference/androidx/work/package-summary.
 - Retain foreground location initially for upstream discovery; review whether it can be eliminated on newer Android versions.
 - Keep original application ID for DIY integration; cannot coexist with the standard app under the same ID.
@@ -45,4 +45,4 @@ No signing credentials are configured by committing this workflow; the owner mus
 If DvLite does not stream on Fit 3, inspect sanitized diagnostic logs (remove MAC addresses, credentials and health data). Do not assume firmware supports the required commands. Do not modify the watch firmware.
 
 ## Status
-Build #5 compiled successfully, passed selected final manifest checks, and published the initial unsigned artifact. Signing and latest-audit cleanup are configured but not yet tested. Owner credentials, first signed build, runtime testing and complete security audit are pending.
+Build #7 compiled, signed, verified and uploaded successfully, and cleanup removed older artifacts. Play Protect blocked installation with a sensitive-data warning. The next revision removes unused notification service registrations entirely and strengthens manifest checks. The new revision, device compatibility, runtime behavior and complete security audit remain unverified. Keep Play Protect enabled; if a reviewed APK is still blocked, use the official Play Protect appeal process.
