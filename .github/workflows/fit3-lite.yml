@@ -11,7 +11,7 @@ jobs:
     if: github.ref == 'refs/heads/fit3-lite'
     outputs:
       apk-id: ${{ steps.apk.outputs.artifact-id }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +36,17 @@ jobs:
           git -C upstream diff > reports/fit3-lite.patch
           git -C upstream rev-parse HEAD > reports/source-commit.txt
       - name: Install Android SDK 37
-        run: sdkmanager 'platforms;android-37'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_TOOLS="$SDK_ROOT/cmdline-tools/latest/bin"
+          test -x "$SDK_TOOLS/sdkmanager"
+          test -x "$SDK_TOOLS/apkanalyzer"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_TOOLS" >> "$GITHUB_PATH"
+          "$SDK_TOOLS/sdkmanager" --sdk_root="$SDK_ROOT" 'platforms;android-37'
+          test -f "$SDK_ROOT/platforms/android-37/android.jar"
       - name: Compile release (unsigned)
         working-directory: upstream
         run: bash gradlew --no-daemon :app:assembleMainlineRelease
