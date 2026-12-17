@@ -39,9 +39,12 @@ def patch(root):
         name = node.get(A+"name")
         if name in BLOCKED:
             found.add(name)
-            node.set(A+"enabled", "false")
-            node.set(A+"exported", "false")
-            print("Disable:", name)
+            # This Lite variant does not relay notifications. Remove registration
+            # completely; a disabled service still declares a sensitive binding.
+            node.clear()
+            node.set(A+"name", name)
+            node.set(T+"node", "remove")
+            print("Remove notification service registration:", name)
     if found != BLOCKED:
         raise ValueError(f"Unexpected notification service declarations: {found}")
     queries = m.find("queries")
@@ -81,15 +84,28 @@ def verify(path):
     if app is None:
         raise ValueError("Missing application")
     active = []
-    for s in app.findall("service"):
-        name = s.get(A+"name", "")
-        listener = (s.get(A+"permission") == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-                    or name in BLOCKED or any(name == PACKAGE+b for b in BLOCKED)
-                    or any(a.get(A+"name") == "android.service.notification.NotificationListenerService" for a in s.findall("intent-filter/action")))
-        if listener and s.get(A+"enabled") != "false":
-            active.append(name)
+    sensitive_bindings = {
+        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+        "android.permission.BIND_ACCESSIBILITY_SERVICE",
+    }
+    sensitive_actions = {
+        "android.service.notification.NotificationListenerService",
+        "android.accessibilityservice.AccessibilityService",
+    }
+    for component in app.iter():
+        name = component.get(A+"name", "")
+        declared = (component.get(A+"permission") in sensitive_bindings
+                    or (component.tag == "service" and
+                        (name in BLOCKED or any(name == PACKAGE+b for b in BLOCKED)))
+                    or any(a.get(A+"name") in sensitive_actions
+                           for a in component.findall("intent-filter/action")))
+        if declared:
+            active.append(name or component.tag)
+    for declaration in root.findall("permission"):
+        if declaration.get(A+"name") in sensitive_bindings:
+            active.append(declaration.get(A+"name"))
     print("Final APK permissions:", *sorted(str(p) for p in perms), sep="\n")
-    print("Unexpected:", sorted(str(p) for p in unexpected), "Missing:", sorted(missing), "Active listener services:", active)
+    print("Unexpected:", sorted(str(p) for p in unexpected), "Missing:", sorted(missing), "Sensitive component declarations:", active)
     if unexpected or missing or active or app.get(A+"debuggable") == "true":
         raise SystemExit("FAIL: manifest gate; review required. Do not distribute or install.")
     print("PASS: selected manifest privacy checks. Not a complete security audit.")
