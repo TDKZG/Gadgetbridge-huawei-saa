@@ -19,6 +19,7 @@ The workflow checks out the pinned upstream commit, applies scripts/prepare_lite
 - No firmware changes; keep Huawei DvLite sensor code and manual experimental opt-in.
 - Remove SMS, contacts, call, camera, background location, Internet Helper and other permissions outside the initial allowlist.
 - Disable Android notification listener and monitor services; limit initial permission wizard.
+- Permit only the additional normal AndroidX WorkManager ACCESS_NETWORK_STATE permission observed in build #4. It does not grant network socket access; INTERNET remains forbidden. See https://developer.android.com/reference/androidx/work/package-summary.
 - Retain foreground location initially for upstream discovery; review whether it can be eliminated on newer Android versions.
 - Keep original application ID for DIY integration; cannot coexist with the standard app under the same ID.
 - Other integration code and exported components still require review. The manifest gate is not a full security audit.
