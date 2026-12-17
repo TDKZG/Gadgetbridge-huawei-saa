@@ -3,7 +3,17 @@
 This branch is based on [Huawei SAA v0.4](https://github.com/SyriusM/Gadgetbridge-huawei-saa/tree/bbee6dbbc64717b4302a90092217c5e14d028d2c). Gadgetbridge is AGPLv3; existing license and notices remain in effect. Watch Fit 3 live sensor support is unverified.
 
 ## Build
-The workflow checks out the pinned upstream commit, applies scripts/prepare_lite.py, builds a non-debug release and checks the final APK manifest against a restrictive allowlist. It publishes only unsigned artifacts for inspection, not installation. No secrets or write permissions are required. The source patch and manifest are included as audit artifacts. The complete corresponding source is the pinned upstream commit plus the patch and build instructions in this branch.
+The workflow checks out the pinned upstream commit, applies scripts/prepare_lite.py, builds a non-debug release and checks the final APK manifest against a restrictive allowlist. It publishes only unsigned artifacts for inspection, not installation. No user-supplied secrets are required. The build job has read-only permissions; separate cleanup jobs use the built-in token with Actions write permission only. The source patch and manifest are included as audit artifacts. The complete corresponding source is the pinned upstream commit plus the patch and build instructions in this branch.
+
+## Storage and build policy (approved)
+- Manual dispatch only; no build on push, no scheduled build, no persistent GitHub Gradle cache.
+- Standard GitHub-hosted Ubuntu runner, 30-minute build timeout, one active workflow at a time (pending manual requests can be superseded).
+- Retain the newest successfully built, verified and uploaded unsigned APK for up to 90 days. Only after confirming the new artifact, delete older artifacts named fit3-lite-unsigned from this branch. Failed builds leave previous APKs untouched. If cleanup fails, duplicates may remain until a subsequent successful run.
+- Audit artifacts expire after 3 days. Repository retention must allow 90 days.
+- On each manual run, delete only completed Fit 3 workflow logs older than 7 days, not the runs, APKs or other workflows. If no build runs, GitHub's repository-wide retention applies instead (up to 90 days). Strict seven-day expiry is not guaranteed by this manual-only policy.
+- Keep source history. Do not use paid runners or store release APKs in Git.
+- To make manual dispatch available, set fit3-lite as default branch in repository settings (original upstream branch remains intact). Enable Actions only after reviewing inherited workflows; disable any unrelated workflows if present.
+- The APK is unsigned and for inspection only. No installation until signing and review.
 
 ## Design choices
 - No firmware changes; keep Huawei DvLite sensor code and manual experimental opt-in.
