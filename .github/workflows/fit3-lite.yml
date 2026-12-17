@@ -1,4 +1,4 @@
-name: Fit 3 Lite - experimental unsigned build
+name: Fit 3 Lite - signed experimental build
 on:
   workflow_dispatch:
 concurrency:
@@ -11,12 +11,24 @@ jobs:
     if: github.ref == 'refs/heads/fit3-lite'
     outputs:
       apk-id: ${{ steps.apk.outputs.artifact-id }}
+      audit-id: ${{ steps.audit.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check signing configuration before building
+        shell: bash
+        env:
+          FIT3_KEYSTORE_B64: ${{ secrets.FIT3_KEYSTORE_B64 }}
+          FIT3_KEYSTORE_PASSWORD: ${{ secrets.FIT3_KEYSTORE_PASSWORD }}
+          FIT3_CERT_SHA256: ${{ vars.FIT3_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$FIT3_KEYSTORE_B64" || { echo "::error::FIT3_KEYSTORE_B64 is missing"; exit 1; }
+          test -n "$FIT3_KEYSTORE_PASSWORD" || { echo "::error::FIT3_KEYSTORE_PASSWORD is missing"; exit 1; }
+          [[ "$FIT3_CERT_SHA256" =~ ^[[:xdigit:]]{64}$ ]] || { echo "::error::FIT3_CERT_SHA256 variable must contain 64 hex digits"; exit 1; }
       - name: Checkout pinned Huawei SAA source
         uses: actions/checkout@v4
         with:
@@ -65,7 +77,7 @@ jobs:
       - name: Compile release (unsigned)
         working-directory: upstream
         run: bash gradlew --no-daemon --stacktrace :app:assembleMainlineRelease
-      - name: Inspect final APK permissions
+      - name: Inspect unsigned APK permissions before signing
         shell: bash
         run: |
           set -euo pipefail
@@ -73,22 +85,54 @@ jobs:
           test "${#apks[@]}" = 1
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "${apks[0]}" > reports/AndroidManifest.xml
           python3 scripts/prepare_lite.py verify reports/AndroidManifest.xml | tee reports/manifest-check.txt
+      - name: Sign, verify certificate and recheck signed APK
+        shell: bash
+        env:
+          FIT3_KEYSTORE_B64: ${{ secrets.FIT3_KEYSTORE_B64 }}
+          FIT3_KEYSTORE_PASSWORD: ${{ secrets.FIT3_KEYSTORE_PASSWORD }}
+          FIT3_CERT_SHA256: ${{ vars.FIT3_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/fit3-signing.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s' "$FIT3_KEYSTORE_B64" | base64 --decode > "$work/fit3.p12"
+          unset FIT3_KEYSTORE_B64
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          mapfile -t apks < <(find upstream/app/build/outputs/apk/mainline/release -name '*.apk')
+          test "${#apks[@]}" = 1
+          "$tools/zipalign" -P 16 -f 4 "${apks[0]}" "$work/aligned.apk"
+          "$tools/apksigner" sign --ks "$work/fit3.p12" --ks-type PKCS12 \
+            --ks-key-alias fit3lite --ks-pass env:FIT3_KEYSTORE_PASSWORD \
+            --key-pass env:FIT3_KEYSTORE_PASSWORD --out "$work/signed.apk" "$work/aligned.apk"
+          unset FIT3_KEYSTORE_PASSWORD
+          rm -f -- "$work/fit3.p12"
+          "$tools/zipalign" -c -P 16 4 "$work/signed.apk"
+          "$tools/apksigner" verify --verbose --print-certs "$work/signed.apk" | tee reports/apk-signature.txt
+          mapfile -t certs < <(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]{64})$/\1/p' reports/apk-signature.txt)
+          test "${#certs[@]}" = 1
+          [[ "${certs[0],,}" = "${FIT3_CERT_SHA256,,}" ]] || { echo "::error::Signing certificate mismatch"; exit 1; }
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$work/signed.apk" > reports/AndroidManifest-signed.xml
+          python3 scripts/prepare_lite.py verify reports/AndroidManifest-signed.xml | tee reports/manifest-signed-check.txt
+          cmp reports/AndroidManifest.xml reports/AndroidManifest-signed.xml
           mkdir -p verified
-          cp "${apks[0]}" verified/fit3-lite-unsigned.apk
-          (cd verified && sha256sum fit3-lite-unsigned.apk > SHA256SUMS.txt)
+          cp "$work/signed.apk" verified/fit3-lite.apk
+          cp reports/apk-signature.txt verified/SIGNATURE.txt
+          (cd verified && sha256sum fit3-lite.apk > SHA256SUMS.txt)
       - name: Upload diagnostics even on failure
         if: always()
+        id: audit
         uses: actions/upload-artifact@v4
         with:
           name: fit3-lite-audit
           path: reports/
           if-no-files-found: warn
           retention-days: 3
-      - name: Upload unsigned APK only after passing checks
+      - name: Upload signed APK only after passing all checks
         id: apk
         uses: actions/upload-artifact@v4
         with:
-          name: fit3-lite-unsigned
+          name: fit3-lite-signed
           path: verified/
           if-no-files-found: error
           retention-days: 90
@@ -111,18 +155,22 @@ jobs:
             const keepId = Number(process.env.KEEP_ARTIFACT_ID);
             if (!Number.isSafeInteger(keepId) || keepId <= 0) throw new Error('Invalid artifact ID');
             const { data: keep } = await github.rest.actions.getArtifact({ ...scope, artifact_id: keepId });
-            if (keep.name !== 'fit3-lite-unsigned' || keep.expired || keep.size_in_bytes <= 0 ||
+            if (keep.name !== 'fit3-lite-signed' || keep.expired || keep.size_in_bytes <= 0 ||
                 keep.workflow_run?.id !== context.runId ||
                 keep.workflow_run?.head_branch !== 'fit3-lite') {
               throw new Error('New APK not confirmed; no deletion performed');
             }
             const cutoff = Date.parse(keep.created_at);
             if (!Number.isFinite(cutoff)) throw new Error('Invalid upload time');
-            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
-              ...scope, name: 'fit3-lite-unsigned', per_page: 100
-            });
+            const names = ['fit3-lite-signed', 'fit3-lite-unsigned'];
+            const artifacts = [];
+            for (const name of names) {
+              artifacts.push(...await github.paginate(github.rest.actions.listArtifactsForRepo, {
+                ...scope, name, per_page: 100
+              }));
+            }
             for (const a of artifacts) {
-              if (a.id === keepId || a.name !== keep.name || a.workflow_run?.head_branch !== 'fit3-lite') continue;
+              if (a.id === keepId || !names.includes(a.name) || a.workflow_run?.head_branch !== 'fit3-lite') continue;
               const time = Date.parse(a.created_at);
               if (!Number.isFinite(time) || time > cutoff || (time === cutoff && a.id >= keepId)) continue;
               try {
@@ -142,7 +190,40 @@ jobs:
       actions: write
       contents: read
     steps:
+      - name: Keep only latest Fit 3 audit artifact when replacement exists
+        if: needs.build.outputs.audit-id != ''
+        uses: actions/github-script@v8
+        env:
+          KEEP_AUDIT_ID: ${{ needs.build.outputs.audit-id }}
+        with:
+          script: |
+            const scope = context.repo;
+            const keepId = Number(process.env.KEEP_AUDIT_ID);
+            if (!Number.isSafeInteger(keepId) || keepId <= 0) throw new Error('Invalid audit artifact ID');
+            const { data: keep } = await github.rest.actions.getArtifact({ ...scope, artifact_id: keepId });
+            if (keep.name !== 'fit3-lite-audit' || keep.expired || keep.size_in_bytes <= 0 ||
+                keep.workflow_run?.id !== context.runId ||
+                keep.workflow_run?.head_branch !== 'fit3-lite') {
+              throw new Error('New audit not confirmed; no deletion performed');
+            }
+            const cutoff = Date.parse(keep.created_at);
+            if (!Number.isFinite(cutoff)) throw new Error('Invalid audit upload time');
+            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
+              ...scope, name: 'fit3-lite-audit', per_page: 100
+            });
+            for (const a of artifacts) {
+              if (a.id === keepId || a.name !== keep.name || a.workflow_run?.head_branch !== 'fit3-lite') continue;
+              const time = Date.parse(a.created_at);
+              if (!Number.isFinite(time) || time > cutoff || (time === cutoff && a.id >= keepId)) continue;
+              try {
+                await github.rest.actions.deleteArtifact({ ...scope, artifact_id: a.id });
+                core.info('Deleted old Fit 3 audit artifact ' + a.id);
+              } catch (e) {
+                if (e.status !== 404) throw e;
+              }
+            }
       - name: Remove Fit 3 build logs older than 7 days (not artifacts or runs)
+        if: always()
         uses: actions/github-script@v8
         with:
           script: |
