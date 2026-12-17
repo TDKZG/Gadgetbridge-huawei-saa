@@ -1,0 +1,67 @@
+name: Fit 3 Lite - experimental unsigned build
+on:
+  push:
+    branches: [fit3-lite]
+    paths:
+      - scripts/prepare_lite.py
+      - .github/workflows/fit3-lite.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout pinned Huawei SAA source
+        uses: actions/checkout@v4
+        with:
+          repository: SyriusM/Gadgetbridge-huawei-saa
+          ref: bbee6dbbc64717b4302a90092217c5e14d028d2c
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare and record source changes
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          python3 scripts/prepare_lite.py patch upstream | tee reports/patch.txt
+          git -C upstream diff > reports/fit3-lite.patch
+          git -C upstream rev-parse HEAD > reports/source-commit.txt
+      - name: Install Android SDK 37
+        run: sdkmanager 'platforms;android-37'
+      - name: Compile release (unsigned)
+        working-directory: upstream
+        run: bash gradlew --no-daemon :app:assembleMainlineRelease
+      - name: Inspect final APK permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find upstream/app/build/outputs/apk/mainline/release -name '*.apk')
+          test "${#apks[@]}" = 1
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "${apks[0]}" > reports/AndroidManifest.xml
+          python3 scripts/prepare_lite.py verify reports/AndroidManifest.xml | tee reports/manifest-check.txt
+          mkdir -p verified
+          cp "${apks[0]}" verified/fit3-lite-unsigned.apk
+          (cd verified && sha256sum fit3-lite-unsigned.apk > SHA256SUMS.txt)
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fit3-lite-audit
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload unsigned APK only after passing checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: fit3-lite-unsigned
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
