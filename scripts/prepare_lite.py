@@ -13,7 +13,22 @@ ET.register_namespace("tools", T[1:-1])
 PACKAGE = "nodomain.freeyourgadget.gadgetbridge"
 ALLOWED = {"android.permission." + p for p in """BLUETOOTH BLUETOOTH_ADMIN BLUETOOTH_SCAN BLUETOOTH_CONNECT ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATION SCHEDULE_EXACT_ALARM WAKE_LOCK REQUEST_IGNORE_BATTERY_OPTIMIZATIONS RECEIVE_BOOT_COMPLETED FOREGROUND_SERVICE FOREGROUND_SERVICE_CONNECTED_DEVICE FOREGROUND_SERVICE_DATA_SYNC FOREGROUND_SERVICE_SPECIAL_USE REQUEST_COMPANION_RUN_IN_BACKGROUND REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE VIBRATE POST_NOTIFICATIONS""".split()}
 PERM_TAGS = {"uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"}
-BLOCKED = {".externalevents.NotificationListener", ".service.NotificationCollectorMonitorService"}
+NOTIFICATION_LISTENER = PACKAGE + ".externalevents.NotificationListener"
+NOTIFICATION_MONITOR = PACKAGE + ".service.NotificationCollectorMonitorService"
+NOTIFICATION_BIND = "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+NOTIFICATION_ACTION = "android.service.notification.NotificationListenerService"
+ACCESSIBILITY_BIND = "android.permission.BIND_ACCESSIBILITY_SERVICE"
+ACCESSIBILITY_ACTION = "android.accessibilityservice.AccessibilityService"
+
+
+def component_name(name):
+    if name.startswith("."):
+        return PACKAGE + name
+    return name if "." in name else PACKAGE + "." + name
+
+
+def component_actions(component):
+    return {action.get(A+"name") for action in component.findall("intent-filter/action")}
 
 def patch(root):
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
@@ -34,24 +49,31 @@ def patch(root):
     app = m.find("application")
     if app is None:
         raise ValueError("Missing application")
-    found = set()
-    for node in app.findall("service"):
-        name = node.get(A+"name")
-        if name in BLOCKED:
-            found.add(name)
-            # This Lite variant does not relay notifications. Remove registration
-            # completely; a disabled service still declares a sensitive binding.
-            node.clear()
-            node.set(A+"name", name)
-            node.set(T+"node", "remove")
-            print("Remove notification service registration:", name)
-    if found != BLOCKED:
-        raise ValueError(f"Unexpected notification service declarations: {found}")
+    # Restore native notification forwarding. The listener remains protected by
+    # Android's system-only binding permission; the user grants access separately
+    # in Android settings. Do not add it to the initial permissions wizard.
+    listeners = [n for n in app.findall("service")
+                 if component_name(n.get(A+"name", "")) == NOTIFICATION_LISTENER]
+    monitors = [n for n in app.findall("service")
+                if component_name(n.get(A+"name", "")) == NOTIFICATION_MONITOR]
+    if (len(listeners) != 1 or len(monitors) != 1
+            or listeners[0].get(A+"permission") != NOTIFICATION_BIND
+            or component_actions(listeners[0]) != {NOTIFICATION_ACTION}
+            or listeners[0].get(A+"exported") != "false"):
+        raise ValueError("Unexpected upstream notification service declarations")
+    # Keep the optional upstream recovery monitor strictly internal.
+    monitors[0].set(A+"exported", "false")
+    print("Keep optional notification listener and internal recovery monitor")
     queries = m.find("queries")
     if queries is None:
         queries = ET.SubElement(m, "queries")
     if not any(n.get(A+"name") == "com.urbandroid.sleep" for n in queries.findall("package")):
         ET.SubElement(queries, "package", {A+"name": "com.urbandroid.sleep"})
+    # Allow listing launchable apps in the notification selection UI without
+    # requesting QUERY_ALL_PACKAGES (other invisible apps stay invisible).
+    launcher_query = ET.SubElement(queries, "intent")
+    ET.SubElement(launcher_query, "action", {A+"name": "android.intent.action.MAIN"})
+    ET.SubElement(launcher_query, "category", {A+"name": "android.intent.category.LAUNCHER"})
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
     java = root / "app/src/main/java/nodomain/freeyourgadget/gadgetbridge/util/PermissionsUtils.java"
@@ -116,28 +138,41 @@ def verify(path):
     if app is None:
         raise ValueError("Missing application")
     active = []
-    sensitive_bindings = {
-        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
-        "android.permission.BIND_ACCESSIBILITY_SERVICE",
-    }
-    sensitive_actions = {
-        "android.service.notification.NotificationListenerService",
-        "android.accessibilityservice.AccessibilityService",
-    }
+    listener_count = 0
+    monitor_count = 0
+    sensitive_bindings = {NOTIFICATION_BIND, ACCESSIBILITY_BIND}
+    sensitive_actions = {NOTIFICATION_ACTION, ACCESSIBILITY_ACTION}
     for component in app.iter():
-        name = component.get(A+"name", "")
-        declared = (component.get(A+"permission") in sensitive_bindings
-                    or (component.tag == "service" and
-                        (name in BLOCKED or any(name == PACKAGE+b for b in BLOCKED)))
-                    or any(a.get(A+"name") in sensitive_actions
-                           for a in component.findall("intent-filter/action")))
-        if declared:
-            active.append(name or component.tag)
+        raw_name = component.get(A+"name", "")
+        name = component_name(raw_name)
+        binding = component.get(A+"permission")
+        actions = component_actions(component)
+        if component.tag == "service" and name == NOTIFICATION_LISTENER:
+            listener_count += 1
+            if (binding != NOTIFICATION_BIND
+                    or actions != {NOTIFICATION_ACTION}
+                    or component.get(A+"exported") != "false"
+                    or component.get(A+"enabled") == "false"):
+                active.append("Invalid notification listener: " + name)
+            continue
+        if component.tag == "service" and name == NOTIFICATION_MONITOR:
+            monitor_count += 1
+            if (binding is not None or actions
+                    or component.get(A+"exported") != "false"):
+                active.append("Invalid notification monitor: " + name)
+            continue
+        if binding in sensitive_bindings or actions & sensitive_actions:
+            active.append(raw_name or component.tag)
     for declaration in root.findall("permission"):
         if declaration.get(A+"name") in sensitive_bindings:
             active.append(declaration.get(A+"name"))
+    if app.get(A+"permission") in sensitive_bindings:
+        active.append("Application-level sensitive binding")
+    if listener_count != 1 or monitor_count != 1:
+        active.append(f"Expected one listener and one internal monitor; got {listener_count}/{monitor_count}")
     print("Final APK permissions:", *sorted(str(p) for p in perms), sep="\n")
-    print("Unexpected:", sorted(str(p) for p in unexpected), "Missing:", sorted(missing), "Sensitive component declarations:", active)
+    print("Optional notification access: exactly one protected listener and internal monitor")
+    print("Unexpected:", sorted(str(p) for p in unexpected), "Missing:", sorted(missing), "Unexpected sensitive component declarations:", active)
     if unexpected or missing or active or app.get(A+"debuggable") == "true":
         raise SystemExit("FAIL: manifest gate; review required. Do not distribute or install.")
     print("PASS: selected manifest privacy checks. Not a complete security audit.")
